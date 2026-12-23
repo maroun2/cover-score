@@ -111,8 +111,11 @@ def check_thumbnail_readability(img):
     max_pts = 15
     ratio = img.width / THUMB_WIDTH
     thumb = img.resize((THUMB_WIDTH, int(img.height / ratio)), Image.LANCZOS)
-    title_zone = thumb.crop((0, 0, thumb.width, thumb.height // 3))
-    stddev = ImageStat.Stat(title_zone.convert("L")).stddev[0]
+    top_zone = thumb.crop((0, 0, thumb.width, thumb.height // 3))
+    bot_zone = thumb.crop((0, 2 * thumb.height // 3, thumb.width, thumb.height))
+    top_std = ImageStat.Stat(top_zone.convert("L")).stddev[0]
+    bot_std = ImageStat.Stat(bot_zone.convert("L")).stddev[0]
+    stddev = max(top_std, bot_std)  # title may be at top or bottom
 
     if stddev >= 70:
         score, feedback, icon = max_pts, "Strong contrast in title zone at thumbnail size", "✓"
@@ -132,14 +135,19 @@ def check_thumbnail_readability(img):
 
 def check_wcag_contrast(img):
     max_pts = 15
-    title_zone = img.crop((0, 0, img.width, img.height // 3))
-    small = title_zone.resize((100, 33), Image.LANCZOS)
-    pixels = list(small.getdata())
-    luminances = sorted([relative_luminance(*p) for p in pixels])
-    n = len(luminances)
-    dark_avg = sum(luminances[:n // 5]) / max(n // 5, 1)
-    bright_avg = sum(luminances[-(n // 5):]) / max(n // 5, 1)
-    ratio = contrast_ratio(bright_avg, dark_avg)
+    top_zone = img.crop((0, 0, img.width, img.height // 3))
+    bot_zone = img.crop((0, 2 * img.height // 3, img.width, img.height))
+    # Check both zones, use the one with higher contrast (title may be top or bottom)
+    best_ratio = 0
+    for zone in [top_zone, bot_zone]:
+        sm = zone.resize((100, 33), Image.LANCZOS)
+        px = list(sm.getdata())
+        lums = sorted([relative_luminance(*p) for p in px])
+        n = len(lums)
+        d = sum(lums[:n // 5]) / max(n // 5, 1)
+        b = sum(lums[-(n // 5):]) / max(n // 5, 1)
+        best_ratio = max(best_ratio, contrast_ratio(b, d))
+    ratio = best_ratio
 
     if ratio >= WCAG_AA_NORMAL:
         score, feedback, icon = max_pts, f"Contrast ratio {ratio:.1f}:1 — passes WCAG AA", "✓"
@@ -211,9 +219,15 @@ def check_color_diversity(img):
 
 def check_title_zone_clarity(img):
     max_pts = 10
-    title_zone = img.crop((0, 0, img.width, img.height // 3))
-    edges = title_zone.convert("L").filter(ImageFilter.FIND_EDGES)
-    edge_mean = ImageStat.Stat(edges).mean[0]
+    top_zone = img.crop((0, 0, img.width, img.height // 3))
+    bot_zone = img.crop((0, 2 * img.height // 3, img.width, img.height))
+    top_edges = ImageStat.Stat(top_zone.convert("L").filter(ImageFilter.FIND_EDGES)).mean[0]
+    bot_edges = ImageStat.Stat(bot_zone.convert("L").filter(ImageFilter.FIND_EDGES)).mean[0]
+    # Use zone closer to ideal range (15-40); if both outside, use the better one
+    def score_edge(e):
+        if 15 <= e <= 40: return 0  # ideal
+        return min(abs(e - 15), abs(e - 40))
+    edge_mean = top_edges if score_edge(top_edges) <= score_edge(bot_edges) else bot_edges
 
     if 15 <= edge_mean <= 40:
         score, feedback, icon = max_pts, "Title zone clean — text against clear background", "✓"
