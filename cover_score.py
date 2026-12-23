@@ -583,36 +583,32 @@ def tex_check_font_count(tex_content):
                        "Use exactly 2 contrasting fonts" if n != 2 else None)
 
 
+SPINE_MARKER = re.compile(
+    r'^[ \t]*%[ \t=*#-]*spine\b(?![ \t]*width)[^\n]*|\\begin\{[^}\n]*spine[^\n]*',
+    re.IGNORECASE | re.MULTILINE)
+NEXT_SECTION = re.compile(r'^[ \t]*%[^\n]*\b(?:front|back)\b', re.IGNORECASE | re.MULTILINE)
+# A use of the title macro, not \titlefont, \titlecolor or a \def/\newcommand of it.
+TITLE_USE = re.compile(
+    r'(?<!\\def)(?<!\\newcommand)(?<!\\newcommand\{)'
+    r'(?:\\booktitle(?![A-Za-z@])|\\title(?![A-Za-z@{\[]))')
+
+
 def tex_check_spine_match(tex_content):
-    """Check if spine text matches the title on front cover."""
+    """Check that the spine section prints the title through the title macro."""
     max_pts = 5
+    markers = list(SPINE_MARKER.finditer(tex_content))
 
-    # Extract title — look for common patterns
-    title_match = re.search(r'\\def\\booktitle\{([^}]+)\}', tex_content)
-    if not title_match:
-        title_match = re.search(r'\\newcommand\{?\\booktitle\}?\{([^}]+)\}', tex_content)
-    if not title_match:
-        # A bare \booktitle use; the spine section below decides.
-        title_match = re.search(r'\\booktitle', tex_content)
+    for marker in markers:
+        section = tex_content[marker.end():marker.end() + 500]
+        end = NEXT_SECTION.search(section)
+        if end:
+            section = section[:end.start()]
+        if TITLE_USE.search(strip_tex_comments(section)):
+            return make_result("Spine Text Match", max_pts, max_pts, "✓",
+                               "Spine uses title macro — consistent", "Macro reference in spine")
 
-    # Look for spine section
-    spine_match = re.search(r'%.*[Ss]pine|\\begin\{.*spine', tex_content, re.IGNORECASE)
-
-    if not spine_match and not title_match:
-        return make_skipped("Spine Text Match", max_pts, "Could not parse title/spine — manual check needed")
-
-    # If title defined as variable and used in spine, it's consistent
-    # Check for hardcoded spine text that might differ
-    spine_section = ""
-    spine_start = tex_content.find("% Spine") if "% Spine" in tex_content else tex_content.find("spine")
-    if spine_start >= 0:
-        spine_section = tex_content[spine_start:spine_start + 500]
-
-    if "\\booktitle" in spine_section or "\\title" in spine_section:
-        return make_result("Spine Text Match", max_pts, max_pts, "✓",
-                           "Spine uses title macro — consistent", "Macro reference in spine")
-
-    # Can't determine automatically
+    if not markers:
+        return make_skipped("Spine Text Match", max_pts, "No spine section found — manual check needed")
     return make_skipped("Spine Text Match", max_pts, "Spine text could not be auto-verified — manual check needed")
 
 
@@ -1126,6 +1122,10 @@ def pdf_check_dimensions(page_w, page_h, tex_path=None):
     # KDP full cover must be wider than a single page
     if pdf_w_in < 6.0:
         problems.append(f"PDF width {pdf_w_in:.2f}in — too narrow for KDP cover")
+
+    if not problems and not (pw or ph):
+        return make_skipped("PDF Dimensions", max_pts,
+                            f"PDF is {pdf_w_in:.2f}×{pdf_h_in:.2f}in, no TeX paper size to compare")
 
     if not problems:
         score, feedback, icon = max_pts, f"PDF dimensions {pdf_w_in:.2f}×{pdf_h_in:.2f}in — OK", "✓"

@@ -99,6 +99,36 @@ class TexChecks(Base):
         self.assertEqual((r["score"], r["max"]), (5, 5))
 
 
+class SpineFalsePasses(Base):
+    def assert_skipped(self, tex):
+        r = cs.tex_check_spine_match(tex)
+        self.assertEqual((r["score"], r["max"]), (0, 0), tex)
+
+    def test_font_macro_is_not_the_title(self):
+        # "% Spine Width" header followed by \\titlefont used to score 5/5
+        self.assert_skipped("% Spine Width: 0.092in\n\\newfontfamily\\titlefont{X}\n")
+        self.assert_skipped("% Spine\n\\node {\\titlefont Wrong Words};\n")
+
+    def test_definition_near_a_spine_macro_is_not_a_use(self):
+        self.assert_skipped("\\def\\spinewidth{0.2in}\n\\def\\booktitle{Cats}\n")
+        self.assert_skipped("% Spine\n\\newcommand{\\booktitle}{Cats}\n")
+
+    def test_commented_or_front_cover_title_does_not_count(self):
+        self.assert_skipped("% Spine\n% \\node {\\booktitle};\n")
+        self.assert_skipped("% Spine\n\\draw (0,0);\n% Front cover\n\\node {\\booktitle};\n")
+
+    def test_banner_comment_marks_the_spine(self):
+        r = cs.tex_check_spine_match("% ===== SPINE =====\n\\node[rotate=-90] {\\booktitle};\n")
+        self.assertEqual((r["score"], r["max"]), (5, 5))
+
+    def test_pdf_size_without_tex_is_not_scored(self):
+        r = cs.pdf_check_dimensions(900, 666)
+        self.assertEqual((r["score"], r["max"]), (0, 0))
+        tex = self.path("c.tex", "paperwidth=12.5in, paperheight=9.25in")
+        self.assertEqual(cs.pdf_check_dimensions(900, 666, tex)["score"], 5)
+        self.assertEqual(cs.pdf_check_dimensions(200, 666)["max"], 5)  # too narrow still fails
+
+
 class Cli(Base):
     def test_unreadable_inputs_exit_1_without_traceback(self):
         bad = self.path("bad.png", "not an image")
