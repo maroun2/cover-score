@@ -17,7 +17,6 @@ import sys
 import os
 import re
 import subprocess
-import math
 from pathlib import Path
 from xml.etree import ElementTree
 
@@ -103,6 +102,11 @@ def make_result(name, score, max_pts, icon, feedback, detail=None, suggestion=No
     }
 
 
+def make_skipped(name, max_pts, feedback):
+    """A check that could not verify anything: it neither adds nor costs points."""
+    return make_result(name, 0, 0, "~", f"{feedback} (not scored, {max_pts} pts left out)", "Skipped")
+
+
 # ============================================================
 # IMAGE CHECKS (--image)
 # ============================================================
@@ -111,8 +115,11 @@ def check_thumbnail_readability(img):
     max_pts = 15
     ratio = img.width / THUMB_WIDTH
     thumb = img.resize((THUMB_WIDTH, int(img.height / ratio)), Image.LANCZOS)
-    title_zone = thumb.crop((0, 0, thumb.width, thumb.height // 3))
-    stddev = ImageStat.Stat(title_zone.convert("L")).stddev[0]
+    top_zone = thumb.crop((0, 0, thumb.width, thumb.height // 3))
+    bot_zone = thumb.crop((0, 2 * thumb.height // 3, thumb.width, thumb.height))
+    top_std = ImageStat.Stat(top_zone.convert("L")).stddev[0]
+    bot_std = ImageStat.Stat(bot_zone.convert("L")).stddev[0]
+    stddev = max(top_std, bot_std)  # title may be at top or bottom
 
     if stddev >= 70:
         score, feedback, icon = max_pts, "Strong contrast in title zone at thumbnail size", "✓"
@@ -132,14 +139,19 @@ def check_thumbnail_readability(img):
 
 def check_wcag_contrast(img):
     max_pts = 15
-    title_zone = img.crop((0, 0, img.width, img.height // 3))
-    small = title_zone.resize((100, 33), Image.LANCZOS)
-    pixels = list(small.getdata())
-    luminances = sorted([relative_luminance(*p) for p in pixels])
-    n = len(luminances)
-    dark_avg = sum(luminances[:n // 5]) / max(n // 5, 1)
-    bright_avg = sum(luminances[-(n // 5):]) / max(n // 5, 1)
-    ratio = contrast_ratio(bright_avg, dark_avg)
+    top_zone = img.crop((0, 0, img.width, img.height // 3))
+    bot_zone = img.crop((0, 2 * img.height // 3, img.width, img.height))
+    # Check both zones, use the one with higher contrast (title may be top or bottom)
+    best_ratio = 0
+    for zone in [top_zone, bot_zone]:
+        sm = zone.resize((100, 33), Image.LANCZOS)
+        px = list(sm.getdata())
+        lums = sorted([relative_luminance(*p) for p in px])
+        n = len(lums)
+        d = sum(lums[:n // 5]) / max(n // 5, 1)
+        b = sum(lums[-(n // 5):]) / max(n // 5, 1)
+        best_ratio = max(best_ratio, contrast_ratio(b, d))
+    ratio = best_ratio
 
     if ratio >= WCAG_AA_NORMAL:
         score, feedback, icon = max_pts, f"Contrast ratio {ratio:.1f}:1 — passes WCAG AA", "✓"
@@ -211,9 +223,15 @@ def check_color_diversity(img):
 
 def check_title_zone_clarity(img):
     max_pts = 10
-    title_zone = img.crop((0, 0, img.width, img.height // 3))
-    edges = title_zone.convert("L").filter(ImageFilter.FIND_EDGES)
-    edge_mean = ImageStat.Stat(edges).mean[0]
+    top_zone = img.crop((0, 0, img.width, img.height // 3))
+    bot_zone = img.crop((0, 2 * img.height // 3, img.width, img.height))
+    top_edges = ImageStat.Stat(top_zone.convert("L").filter(ImageFilter.FIND_EDGES)).mean[0]
+    bot_edges = ImageStat.Stat(bot_zone.convert("L").filter(ImageFilter.FIND_EDGES)).mean[0]
+    # Use zone closer to ideal range (15-40); if both outside, use the better one
+    def score_edge(e):
+        if 15 <= e <= 40: return 0  # ideal
+        return min(abs(e - 15), abs(e - 40))
+    edge_mean = top_edges if score_edge(top_edges) <= score_edge(bot_edges) else bot_edges
 
     if 15 <= edge_mean <= 40:
         score, feedback, icon = max_pts, "Title zone clean — text against clear background", "✓"
@@ -309,8 +327,7 @@ def check_edge_safety(img):
     margin_y = int(h * BLEED_MARGIN_PCT)
 
     if margin_x < 5 or margin_y < 5:
-        return make_result("Edge Bleed Safety", max_pts, max_pts, "~",
-                           "Image too small to check bleed margins", "Skipped")
+        return make_skipped("Edge Bleed Safety", max_pts, "Image too small to check bleed margins")
 
     gray = img.convert("L")
     def strip_mean(box): return ImageStat.Stat(gray.crop(box)).mean[0]
@@ -351,8 +368,7 @@ def check_subject_centering(img):
                   if s_val > sat_thresh and v_val > val_thresh]
 
     if not subject_xs:
-        return make_result("Subject Centering", max_pts, max_pts, "~",
-                           "No distinct subject detected — skipped", "Skipped")
+        return make_skipped("Subject Centering", max_pts, "No distinct subject detected")
 
     centroid_x = sum(subject_xs) / len(subject_xs)
     pct_x = centroid_x / w * 100
@@ -421,9 +437,13 @@ def run_image_checks(path):
     if not path.exists():
         print(f"ERROR: File not found: {path}")
         sys.exit(1)
-    img = Image.open(path)
-    if img.mode != "RGB":
-        img = img.convert("RGB")
+    try:
+        img = Image.open(path)
+        img = img.convert("RGB") if img.mode != "RGB" else img
+        img.load()
+    except (OSError, ValueError, Image.DecompressionBombError) as e:
+        print(f"ERROR: Cannot read image {path}: {e}")
+        sys.exit(1)
 
     checks = [
         lambda: check_thumbnail_readability(img),
@@ -447,8 +467,17 @@ def run_image_checks(path):
 # ============================================================
 
 def read_tex(path):
-    with open(path, "r", encoding="utf-8") as f:
-        return f.read()
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            return f.read()
+    except (OSError, UnicodeDecodeError) as e:
+        print(f"ERROR: Cannot read TeX file {path}: {e}")
+        sys.exit(1)
+
+
+def strip_tex_comments(tex_content):
+    """Drop % comments (but not \\% literals) so disabled code is not scored."""
+    return re.sub(r'(?<!\\)((?:\\\\)*)%.*', r'\1', tex_content)
 
 
 def tex_check_contrast_boxes(tex_content):
@@ -460,7 +489,7 @@ def tex_check_contrast_boxes(tex_content):
 
     if count == 0:
         return make_result("Text Contrast Boxes", max_pts, max_pts, "✓",
-                           "No \\fill or \\shade boxes — text reads against image", f"Found: 0")
+                           "No \\fill or \\shade boxes — text reads against image", "Found: 0")
     else:
         items = []
         if fills: items.append(f"{len(fills)} \\fill")
@@ -478,12 +507,12 @@ def tex_check_bare_text(tex_content):
     # Look for pdfrender textRenderingMode or textcontour or outline indicators
     has_stroke = bool(re.search(r'textRenderingMode\s*=\s*(?:1|2|Stroke|FillStroke)', tex_content, re.IGNORECASE))
     has_contour = bool(re.search(r'\\textcontour', tex_content))
-    has_shadow = bool(re.search(r'\\shadow|shadow.*text|text.*shadow', tex_content, re.IGNORECASE))
+    bool(re.search(r'\\shadow|shadow.*text|text.*shadow', tex_content, re.IGNORECASE))
 
     # Shadow-only layers (textRenderingMode=0 with offset) are OK for readability
     # What we penalize: thick outlines/strokes on the main text
-    stroke_lines = re.findall(r'textRenderingMode\s*=\s*(?:1|2)', tex_content)
-    fill_stroke_lines = re.findall(r'textRenderingMode\s*=\s*(?:2|FillStroke)', tex_content, re.IGNORECASE)
+    re.findall(r'textRenderingMode\s*=\s*(?:1|2)', tex_content)
+    re.findall(r'textRenderingMode\s*=\s*(?:2|FillStroke)', tex_content, re.IGNORECASE)
 
     # Count distinct rendering layers for title
     # Mode 0=Fill, 1=Stroke, 2=FillStroke — multiple layers = shadow+stroke+fill technique
@@ -538,7 +567,7 @@ def tex_check_font_count(tex_content):
     n = len(font_decls)
 
     if n == 2:
-        score, feedback, icon = max_pts, f"2 fonts — good hierarchy (title + body)", "✓"
+        score, feedback, icon = max_pts, "2 fonts — good hierarchy (title + body)", "✓"
     elif n == 1:
         score, feedback, icon = int(max_pts * 0.6), "Only 1 font — consider adding a display font for title", "~"
     elif n == 3:
@@ -551,46 +580,36 @@ def tex_check_font_count(tex_content):
     fonts_str = ", ".join(sorted(font_decls)) if font_decls else "none"
     return make_result("Font Count & Pairing", score, max_pts, icon, feedback,
                        f"Fonts ({n}): {fonts_str}",
-                       f"Use exactly 2 contrasting fonts" if n != 2 else None)
+                       "Use exactly 2 contrasting fonts" if n != 2 else None)
+
+
+SPINE_MARKER = re.compile(
+    r'^[ \t]*%[ \t=*#-]*spine\b(?![ \t]*width)[^\n]*|\\begin\{[^}\n]*spine[^\n]*',
+    re.IGNORECASE | re.MULTILINE)
+NEXT_SECTION = re.compile(r'^[ \t]*%[^\n]*\b(?:front|back)\b', re.IGNORECASE | re.MULTILINE)
+# A use of the title macro, not \titlefont, \titlecolor or a \def/\newcommand of it.
+TITLE_USE = re.compile(
+    r'(?<!\\def)(?<!\\newcommand)(?<!\\newcommand\{)'
+    r'(?:\\booktitle(?![A-Za-z@])|\\title(?![A-Za-z@{\[]))')
 
 
 def tex_check_spine_match(tex_content):
-    """Check if spine text matches the title on front cover."""
+    """Check that the spine section prints the title through the title macro."""
     max_pts = 5
+    markers = list(SPINE_MARKER.finditer(tex_content))
 
-    # Extract title — look for common patterns
-    title_match = re.search(r'\\def\\booktitle\{([^}]+)\}', tex_content)
-    if not title_match:
-        title_match = re.search(r'\\newcommand\{?\\booktitle\}?\{([^}]+)\}', tex_content)
-    if not title_match:
-        # Try to find title from node text or large font sections
-        title_match = re.search(r'\\booktitle', tex_content)
-        if title_match:
-            # Title is defined via macro, spine likely uses same macro — pass
+    for marker in markers:
+        section = tex_content[marker.end():marker.end() + 500]
+        end = NEXT_SECTION.search(section)
+        if end:
+            section = section[:end.start()]
+        if TITLE_USE.search(strip_tex_comments(section)):
             return make_result("Spine Text Match", max_pts, max_pts, "✓",
-                               "Title uses macro — spine consistency ensured", "\\booktitle macro used")
+                               "Spine uses title macro — consistent", "Macro reference in spine")
 
-    # Look for spine section
-    spine_match = re.search(r'%.*[Ss]pine|\\begin\{.*spine', tex_content, re.IGNORECASE)
-
-    if not spine_match and not title_match:
-        return make_result("Spine Text Match", max_pts, max_pts, "~",
-                           "Could not parse title/spine — manual check needed", "Skipped")
-
-    # If title defined as variable and used in spine, it's consistent
-    # Check for hardcoded spine text that might differ
-    spine_section = ""
-    spine_start = tex_content.find("% Spine") if "% Spine" in tex_content else tex_content.find("spine")
-    if spine_start >= 0:
-        spine_section = tex_content[spine_start:spine_start + 500]
-
-    if "\\booktitle" in spine_section or "\\title" in spine_section:
-        return make_result("Spine Text Match", max_pts, max_pts, "✓",
-                           "Spine uses title macro — consistent", "Macro reference in spine")
-
-    # Can't determine automatically
-    return make_result("Spine Text Match", max_pts, max_pts, "~",
-                       "Spine text could not be auto-verified — manual check needed", "Skipped")
+    if not markers:
+        return make_skipped("Spine Text Match", max_pts, "No spine section found — manual check needed")
+    return make_skipped("Spine Text Match", max_pts, "Spine text could not be auto-verified — manual check needed")
 
 
 def run_tex_checks(path):
@@ -599,11 +618,12 @@ def run_tex_checks(path):
         print(f"ERROR: File not found: {path}")
         sys.exit(1)
     tex = read_tex(path)
+    code = strip_tex_comments(tex)
     results = [
-        tex_check_contrast_boxes(tex),
-        tex_check_bare_text(tex),
-        tex_check_font_count(tex),
-        tex_check_spine_match(tex),
+        tex_check_contrast_boxes(code),
+        tex_check_bare_text(code),
+        tex_check_font_count(code),
+        tex_check_spine_match(tex),  # uses the "% Spine" comment as a marker
     ]
     return results
 
@@ -736,8 +756,7 @@ def pdf_check_text_overlap(words, page_w, page_h):
     """Check if different text blocks overlap each other."""
     max_pts = 10
     if not words:
-        return make_result("Text Overlap", max_pts, max_pts, "~",
-                           "No text found in PDF", "Skipped")
+        return make_skipped("Text Overlap", max_pts, "No text found in PDF")
 
     blocks = group_words_into_blocks(words, y_proximity=5.0)
     blocks = dedupe_multilayer_blocks(blocks)
@@ -817,8 +836,7 @@ def pdf_check_text_anchor(words, page_w, page_h, tex_path=None):
     """Check that title is anchored to a cover edge, not floating."""
     max_pts = 10
     if not words or not page_w or not page_h:
-        return make_result("Text Anchor Zone", max_pts, max_pts, "~",
-                           "Insufficient data for anchor check", "Skipped")
+        return make_skipped("Text Anchor Zone", max_pts, "Insufficient data for anchor check")
 
     # Determine front cover boundaries
     pw, ph, spine = parse_tex_dimensions(tex_path) if tex_path else (None, None, None)
@@ -829,25 +847,21 @@ def pdf_check_text_anchor(words, page_w, page_h, tex_path=None):
         spine_end_in = front_cover_width_in + spine
         # Convert to PDF points (72 dpi in PDF coordinate space)
         front_x_start = spine_end_in / pw * page_w
-        front_x_end = page_w
     else:
         # Assume right half is front cover
         front_x_start = page_w / 2
-        front_x_end = page_w
 
     # Filter words on front cover
     front_words = [w for w in words if w["xMax"] > front_x_start]
     if not front_words:
-        return make_result("Text Anchor Zone", max_pts, max_pts, "~",
-                           "No text on front cover", "Skipped")
+        return make_skipped("Text Anchor Zone", max_pts, "No text on front cover")
 
     # Group into blocks and find title (largest/topmost block)
     blocks = group_words_into_blocks(front_words, y_proximity=5.0)
     blocks = dedupe_multilayer_blocks(blocks)
 
     if not blocks:
-        return make_result("Text Anchor Zone", max_pts, max_pts, "~",
-                           "No text blocks found", "Skipped")
+        return make_skipped("Text Anchor Zone", max_pts, "No text blocks found")
 
     # Title = block with largest total text area or topmost
     def block_area(block):
@@ -922,8 +936,7 @@ def pdf_check_title_dominance(words, page_w, page_h, tex_path=None):
     """Check title occupies 30-60% of front cover area."""
     max_pts = 5
     if not words or not page_w or not page_h:
-        return make_result("Title Dominance", max_pts, max_pts, "~",
-                           "Insufficient data", "Skipped")
+        return make_skipped("Title Dominance", max_pts, "Insufficient data")
 
     pw, ph, spine = parse_tex_dimensions(tex_path) if tex_path else (None, None, None)
 
@@ -976,8 +989,7 @@ def pdf_check_barcode_zone(words, page_w, page_h, tex_path=None):
     """Check that back cover bottom-right is clear for barcode."""
     max_pts = 5
     if not words or not page_w or not page_h:
-        return make_result("Barcode Zone Clear", max_pts, max_pts, "~",
-                           "Insufficient data", "Skipped")
+        return make_skipped("Barcode Zone Clear", max_pts, "Insufficient data")
 
     pw, ph, spine = parse_tex_dimensions(tex_path) if tex_path else (None, None, None)
 
@@ -1007,15 +1019,14 @@ def pdf_check_barcode_zone(words, page_w, page_h, tex_path=None):
                            f"KILLER: Text in barcode zone: {' '.join(texts)}",
                            f"{len(barcode_words)} word(s) in barcode area",
                            "Move text away from back cover bottom-right (barcode area)",
-                           f"Text in barcode zone — KILLER")
+                           "Text in barcode zone — KILLER")
 
 
 def pdf_check_blurb_present(words, page_w, page_h, tex_path=None):
     """Check that back cover has body text (blurb)."""
     max_pts = 5
     if not words or not page_w:
-        return make_result("Blurb Present", max_pts, max_pts, "~",
-                           "Insufficient data", "Skipped")
+        return make_skipped("Blurb Present", max_pts, "Insufficient data")
 
     pw, ph, spine = parse_tex_dimensions(tex_path) if tex_path else (None, None, None)
 
@@ -1028,7 +1039,6 @@ def pdf_check_blurb_present(words, page_w, page_h, tex_path=None):
     # Words on back cover (left side)
     back_words = [w for w in words if w["xMax"] < back_x_end]
     word_count = len(back_words)
-    back_text = " ".join(w["text"] for w in back_words)
 
     if word_count >= 15:
         score, feedback, icon = max_pts, f"Back cover has {word_count} words — blurb present", "✓"
@@ -1047,8 +1057,7 @@ def pdf_check_garbled_text(words):
     """Check for garbled/AI-artifact text via simple heuristics."""
     max_pts = 5
     if not words:
-        return make_result("Text Integrity", max_pts, max_pts, "~",
-                           "No text found", "Skipped")
+        return make_skipped("Text Integrity", max_pts, "No text found")
 
     garbled = []
     for w in words:
@@ -1091,8 +1100,7 @@ def pdf_check_dimensions(page_w, page_h, tex_path=None):
     """Validate PDF dimensions match KDP cover calculator."""
     max_pts = 5
     if not page_w or not page_h:
-        return make_result("PDF Dimensions", max_pts, max_pts, "~",
-                           "Could not read PDF dimensions", "Skipped")
+        return make_skipped("PDF Dimensions", max_pts, "Could not read PDF dimensions")
 
     pw, ph, spine = parse_tex_dimensions(tex_path) if tex_path else (None, None, None)
 
@@ -1115,6 +1123,10 @@ def pdf_check_dimensions(page_w, page_h, tex_path=None):
     if pdf_w_in < 6.0:
         problems.append(f"PDF width {pdf_w_in:.2f}in — too narrow for KDP cover")
 
+    if not problems and not (pw or ph):
+        return make_skipped("PDF Dimensions", max_pts,
+                            f"PDF is {pdf_w_in:.2f}×{pdf_h_in:.2f}in, no TeX paper size to compare")
+
     if not problems:
         score, feedback, icon = max_pts, f"PDF dimensions {pdf_w_in:.2f}×{pdf_h_in:.2f}in — OK", "✓"
     else:
@@ -1134,8 +1146,8 @@ def run_pdf_checks(pdf_path, tex_path=None):
 
     html_content, err = run_pdftotext_bbox(pdf_path)
     if err:
-        print(f"WARNING: {err}")
-        return []
+        print(f"ERROR: PDF checks could not run: {err}", file=sys.stderr)
+        return None
 
     words = parse_bbox_words(html_content)
     page_w, page_h = get_page_dimensions(html_content)
@@ -1162,7 +1174,7 @@ def print_section(title, results):
     print(f"\n  --- {title} ---\n")
     for r in results:
         name = r["name"].ljust(28)
-        score_str = f"{r['score']}/{r['max']}".rjust(6)
+        score_str = (f"{r['score']}/{r['max']}" if r["max"] else "skip").rjust(6)
         print(f"  {r['icon']}  {name} {score_str}  {r['feedback']}")
         if r.get("detail"):
             print(f"     {''.ljust(28)}        {r['detail']}")
@@ -1223,7 +1235,8 @@ def print_report(image_results, tex_results, pdf_results, image_dims=None, image
             print(f"  {i}. {s}")
         print()
 
-    if pct >= 90: rating = "EXCELLENT"
+    if total_max == 0: rating = "NOT SCORED"
+    elif pct >= 90: rating = "EXCELLENT"
     elif pct >= 75: rating = "GOOD"
     elif pct >= 60: rating = "FAIR"
     elif pct >= 40: rating = "NEEDS WORK"
@@ -1274,11 +1287,16 @@ Examples:
         image_results, image_dims = run_image_checks(image_path)
     if tex_path:
         tex_results = run_tex_checks(tex_path)
+    pdf_failed = False
     if pdf_path:
         pdf_results = run_pdf_checks(pdf_path, tex_path)
+        if pdf_results is None:
+            pdf_failed, pdf_results = True, []
 
     print_report(image_results, tex_results, pdf_results,
                  image_dims, image_path, tex_path, pdf_path)
+    if pdf_failed:
+        sys.exit(2)  # requested checks did not run: never report success
 
 
 if __name__ == "__main__":
